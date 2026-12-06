@@ -29,6 +29,7 @@ assert.ok(manifest.dsh.profile.bundles.includes('mindagent-dsh-streaming-tool-ex
 const config = run([cli, '--profile', 'web', '--dump-config'])
 assert.match(config, /id: streaming-tool-execution/u)
 assert.match(config, /streamingToolExecution: true/u)
+assert.match(config, /speculativeTools: \[\]/u)
 const detached = join(home, 'detached.mjs')
 copyFileSync(join(profile, 'node_modules', 'mindagent-dsh-streaming-tool-execution', 'index.js'), detached)
 const plugin = await import(pathToFileURL(detached).href)

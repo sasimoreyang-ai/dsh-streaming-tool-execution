@@ -55,7 +55,7 @@ async function oneTurn({ enabled, shape, callMs, longMs, shortMs, textMs, textCh
     await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
     const harness = ctx.agentLoop
-    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true })
+    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true, speculativeTools: ['probe', 'probe_long', 'probe_short'] })
 
     ctx.on('agent/assistant-stream', ({ agent, frame }) => {
       const m = mark
@@ -84,11 +84,14 @@ async function oneTurn({ enabled, shape, callMs, longMs, shortMs, textMs, textCh
           yield* streamCall(0, 'c-long', 'probe_long', callMs)
           yield* streamCall(1, 'c-s1', 'probe_short', callMs)
           yield* streamCall(2, 'c-s2', 'probe_short', callMs)
-        } else if (shape === 'f4-text-after') {
+        } else if (shape === 'f4-text-after' || shape === 'exclusive-tool') {
           yield* streamCall(0, 'c0', 'probe', callMs)
           for (let i = 0; i < textChunks; i++) { await sleep(textMs); yield { type: 'text-delta', index: 1, text: '.' } }
         }
-        yield finish('tool-calls')
+        if (shape === 'text-only') {
+          for (let i = 0; i < textChunks; i++) { await sleep(textMs); yield { type: 'text-delta', index: 0, text: '.' } }
+        }
+        yield finish(shape === 'text-only' ? 'stop' : 'tool-calls')
       }
     }())
 
@@ -113,7 +116,7 @@ async function oneTurn({ enabled, shape, callMs, longMs, shortMs, textMs, textCh
       register('probe_long', longMs ?? toolShortMs, true)
       register('probe_short', shortMs ?? toolShortMs, true)
     } else {
-      register('probe', toolShortMs, true)
+      register('probe', toolShortMs, shape !== 'exclusive-tool')
     }
 
     const agents = []
@@ -298,13 +301,13 @@ async function concurrencyMode({ repeats, outDir }) {
 
 async function controlMode({ repeats, outDir }) {
   const rows = []
-  for (const kind of ['text-only', 'exclusive-tool']) {
+  for (const kind of ['text-only', 'exclusive-tool', 'f1-single-tail']) {
     for (let repeat = 0; repeat < repeats; repeat++) {
       const order = repeat % 2 === 0 ? [false, true] : [true, false]
       for (const enabled of order) {
         const row = await oneTurn({
           enabled, agentName: `ctl-${kind}-${enabled}-${repeat}`,
-          shape: kind === 'exclusive-tool' ? 'f1-single-tail' : 'f4-text-after',
+          shape: kind,
           callMs: 20, toolShortMs: kind === 'exclusive-tool' ? 300 : 10,
           textMs: 50, textChunks: 8,
         })

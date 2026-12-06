@@ -10,13 +10,31 @@ export const inject = ['tools', 'agentLoop', 'llm']
 const ABANDON_ERROR = 'tool call abandoned with its model attempt'
 const OWNER = Symbol.for('mindagent.streaming-tool-execution.owner')
 
-function parseArguments(raw) {
-  try { return raw ? JSON.parse(raw) : {} }
-  catch { return raw }
+function objectArguments(raw) {
+  try {
+    const value = raw ? JSON.parse(raw) : {}
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined
+  } catch { return undefined }
+}
+
+function continuesBeyond(chunk, index) {
+  if (!(chunk.index > index)) return false
+  if (chunk.type === 'tool-call-delta') return /[^{}\s]/u.test(chunk.argumentsDelta ?? '')
+  return (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && /\S/u.test(chunk.text ?? '')
 }
 
 /** Install version-specific interception, owned and restored by this Cordis fiber. */
 export function apply(ctx, config) {
+  const allowlist = config?.speculativeTools
+  const toggle = config?.streamingToolExecution
+  const enabled = typeof toggle?.get === 'function' ? toggle.get() : toggle
+  if (enabled !== true || !Array.isArray(allowlist) || allowlist.length === 0) return
+  const speculativeTools = new Set(allowlist)
+  const maxSpeculativeCalls = config.maxSpeculativeCalls ?? 2
+  if (!Number.isSafeInteger(maxSpeculativeCalls) || maxSpeculativeCalls < 1) {
+    throw new RangeError('maxSpeculativeCalls must be a positive integer')
+  }
+  let speculativeInFlight = 0
   const tools = ctx.tools
   if (typeof tools.resolve !== 'function' || typeof tools.selectExecutor !== 'function') {
     throw new Error('streaming-tool-execution requires DSH 0.2.2-rc.1 ToolsService and NativeToolExecutor')
@@ -36,10 +54,6 @@ export function apply(ctx, config) {
   const batches = new Set()
   const warnedExecutors = new WeakSet()
   let disposed = false
-  const enabled = () => {
-    const field = config?.streamingToolExecution
-    return typeof field?.get === 'function' ? field.get() === true : field === true
-  }
 
   function abandon(state) {
     state.abandoned = true
@@ -58,6 +72,16 @@ export function apply(ctx, config) {
     steps.delete(agent)
     state.signal.removeEventListener('abort', state.onAbort)
     abandon(state)
+    if (config.trace === true && state.attemptId !== undefined) {
+      try { logger.info(`streaming-tool-execution/step ${JSON.stringify({
+        sessionId: agent.id, turn: state.turn, step: state.step, attemptId: state.attemptId,
+        started: state.next, claimed: state.claimed,
+        advanceMs: state.batchAt === undefined || state.firstStartAt === undefined
+          ? undefined : state.batchAt - state.firstStartAt,
+        outcome: state.outcome ?? 'discarded',
+      })}`) } catch { /* Logging must not interrupt retirement. */ }
+    }
+    if (state.next === 0) return Promise.resolve()
     const previous = draining.get(agent)
     const work = Promise.allSettled([previous, drain(state)]).then(() => {})
     draining.set(agent, work)
@@ -87,13 +111,17 @@ export function apply(ctx, config) {
     const prepare = async input => {
       const state = steps.get(input.agent)
       const entry = state?.byId.get(input.callId)
-      if (!state?.claiming || state.abandoned || state.record !== record || input.parent !== undefined
-        || input.toolSet !== state.toolSet || !entry?.started || entry.served
-        || entry.block.name !== input.name
-        || JSON.stringify(entry.input.arguments) !== JSON.stringify(input.arguments)) {
+      if (!state?.claiming || state.record !== record
+        || input.parent !== undefined || !entry?.started) {
         return originalPrepare.call(pipeline, input)
       }
+      // Never dispatch an admitted body a second time during native consumption.
+      if (entry.served || input.signal !== state.claimSignal
+        || input.toolSet !== state.toolSet || entry.block.name !== input.name) {
+        throw new Error('streaming-tool-execution: native prepare changed a speculative call')
+      }
       entry.served = true
+      state.claimed++
       const prepared = await entry.prepared
       if (prepared.kind === 'dispatch') preparedExecs.set(prepared.exec, entry)
       return prepared
@@ -112,27 +140,32 @@ export function apply(ctx, config) {
   }
 
   function pump(state) {
-    if (state.pumping || state.blocked || state.abandoned || state.claiming || disposed || !enabled()) return
+    if (state.pumping || state.blocked || state.abandoned || state.claiming || disposed) return
     state.pumping = (async () => {
-      while (!state.abandoned && !state.claiming && !disposed && enabled() && state.next < state.calls.length) {
+      while (!state.abandoned && !state.claiming && !disposed && state.next < state.ready) {
         const limit = ctx.agentLoop.config.maxParallelToolCalls.get()
         if (!Number.isInteger(limit) || limit < 1 || state.inFlight.size >= limit) return
+        if (speculativeInFlight >= maxSpeculativeCalls) { state.blocked = true; return }
         const entry = state.calls[state.next]
         // An exclusive or invalid call is a hard boundary for speculation.
         // It and every following call wait for the native model-ordered batch.
-        if (state.record.pipeline.executionMode(entry.input).kind !== 'parallel') {
+        if (!speculativeTools.has(entry.block.name)) { state.blocked = true; return }
+        state.record ??= attachPipeline(state.executor)
+        if (!state.record || state.record.pipeline.executionMode(entry.input).kind !== 'parallel') {
           state.blocked = true
           return
         }
         state.next++
+        state.firstStartAt ??= performance.now()
         entry.started = true
+        speculativeInFlight++
         const { pipeline, originalPrepare, originalDispatch } = state.record
         entry.prepared = Promise.resolve().then(() => originalPrepare.call(pipeline, entry.input))
         entry.outcome = entry.prepared.then(prepared => prepared.kind === 'dispatch'
           ? originalDispatch.call(pipeline, prepared.exec) : prepared)
         state.inFlight.add(entry)
         void entry.outcome.catch(error => logger.warn(`streaming-tool-execution: speculative pipeline failed: ${error}`))
-          .finally(() => { state.inFlight.delete(entry); pump(state) })
+          .finally(() => { speculativeInFlight--; state.inFlight.delete(entry); pump(state) })
         // Policy gates remain ordered even while accepted bodies overlap.
         await entry.prepared
       }
@@ -143,7 +176,7 @@ export function apply(ctx, config) {
       state.pumping = undefined
       // Settlements may have requested replenishment while the gate was awaited.
       const limit = ctx.agentLoop.config.maxParallelToolCalls.get()
-      if (!state.blocked && !state.abandoned && !state.claiming && state.next < state.calls.length
+      if (!state.blocked && !state.abandoned && !state.claiming && state.next < state.ready
         && Number.isInteger(limit) && limit > 0 && state.inFlight.size < limit) pump(state)
     })
   }
@@ -161,20 +194,34 @@ export function apply(ctx, config) {
       if (!state) return originalExecute.call(this, input)
       // Service calls and nested work must not claim a model step's speculation.
       if (input.log?.turn !== state.turn || input.log?.step !== state.step) return originalExecute.call(this, input)
-      const matches = input.toolSet === state.toolSet && tools.selectExecutor(input.agent) === state.executor
-        && state.calls.every(entry => input.calls.some(block => block.id === entry.block.id
-          && block.name === entry.block.name && block.arguments === entry.block.arguments))
-        && new Set(input.calls.map(block => block.id)).size === input.calls.length
-      if (!matches || state.abandoned) {
-        await retire(input.agent)
+      state.batchAt = performance.now()
+      if (state.next === 0) {
+        state.outcome = 'native'
+        void retire(input.agent)
         return originalExecute.call(this, input)
       }
+      const matches = input.toolSet === state.toolSet && tools.selectExecutor(input.agent) === state.executor
+        && state.calls.slice(0, state.next).every((entry, index) => {
+          const block = input.calls[index]
+          return block?.id === entry.block.id && block.name === entry.block.name
+            && block.arguments === entry.block.arguments
+        })
+        && new Set(input.calls.map(block => block.id)).size === input.calls.length
+      if (!matches || state.abandoned) {
+        state.outcome = 'mismatch'
+        await retire(input.agent)
+        throw new Error('streaming-tool-execution: committed batch cannot claim speculative calls')
+      }
       state.claiming = true
+      state.claimSignal = AbortSignal.any([input.signal, state.controller.signal])
       const onAbort = () => abandon(state)
       input.signal.addEventListener('abort', onAbort, { once: true })
       if (input.signal.aborted) onAbort()
-      try { return await originalExecute.call(this, { ...input,
-        signal: AbortSignal.any([input.signal, state.controller.signal]) }) }
+      try {
+        const batch = await originalExecute.call(this, { ...input, signal: state.claimSignal })
+        state.outcome = state.claimed === state.next ? 'claimed' : 'partial'
+        return batch
+      }
       finally {
         input.signal.removeEventListener('abort', onAbort)
         // Unclaimed calls (e.g. cancellation skips) must drain before batch return.
@@ -190,17 +237,15 @@ export function apply(ctx, config) {
   const onRequest = async (payload, next) => {
     const { agent, turn, step, signal } = payload
     if (!agent) return next()
-    await retire(agent)
-    if (!enabled() || disposed || signal.aborted) return next()
+    if (steps.has(agent) || draining.has(agent)) await retire(agent)
+    if (disposed || signal.aborted) return next()
     const admission = admissions.get(agent)
     if (!admission || admission.signal !== signal) return next()
     const executor = tools.selectExecutor(agent)
-    const record = attachPipeline(executor)
-    if (!record) return next()
     const controller = new AbortController()
-    const state = { agent, turn, step, signal, executor, record, controller, toolSet: admission.toolSet,
+    const state = { agent, turn, step, signal, executor, controller, toolSet: admission.toolSet,
       execSignal: AbortSignal.any([signal, controller.signal]), calls: [], byId: new Map(),
-      inFlight: new Set(), next: 0, claiming: false, abandoned: false, blocked: false, pumping: undefined }
+      inFlight: new Set(), openTools: new Set(), ready: 0, next: 0, claimed: 0, claiming: false, abandoned: false, blocked: false, pumping: undefined }
     state.onAbort = () => abandon(state)
     signal.addEventListener('abort', state.onAbort, { once: true })
     steps.set(agent, state)
@@ -226,15 +271,32 @@ export function apply(ctx, config) {
       void retire(agent)
       return
     }
-    if (!enabled() || state.claiming || chunk.type !== 'block-end' || chunk.block?.type !== 'tool-call') return
+    if (state.claiming || state.blocked) return
+    if ((chunk.type === 'block-start' && chunk.blockType === 'tool-call') || chunk.type === 'tool-call-delta') {
+      state.openTools.add(chunk.index)
+    }
+    // Tail-only adapters flush block-end, usage and finish together. Look for
+    // actual progress in a subsequent block before investing in early work.
+    while (state.ready < state.calls.length && continuesBeyond(chunk, state.calls[state.ready].index)) {
+      state.ready++
+    }
+    if (state.ready > state.next) pump(state)
+    if (chunk.type !== 'block-end' || chunk.block?.type !== 'tool-call') return
+    state.openTools.delete(chunk.index)
     const block = chunk.block
     if (state.byId.has(block.id)) return
-    const entry = { block: structuredClone(block), started: false, served: false,
-      input: { callId: block.id, name: block.name, arguments: parseArguments(block.arguments),
+    const args = objectArguments(block.arguments)
+    // Preserve native model order when an adapter interleaves tool blocks.
+    if (!block.id || !block.name || args === undefined || [...state.openTools].some(index => index < chunk.index)
+      || state.calls.at(-1)?.index >= chunk.index) {
+      state.blocked = true
+      return
+    }
+    const entry = { index: chunk.index, block: { ...block }, started: false, served: false,
+      input: { callId: block.id, name: block.name, arguments: args,
         agent, toolSet: state.toolSet, signal: state.execSignal } }
     state.calls.push(entry)
     state.byId.set(block.id, entry)
-    pump(state)
   }
 
   tools.resolve = resolve

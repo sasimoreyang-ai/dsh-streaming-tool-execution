@@ -33,12 +33,12 @@ async function oneTurn({ enabled, callMs, longMs, shortMs, agentName }) {
     await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
     const harness = ctx.agentLoop
-    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true })
+    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true, speculativeTools: ['probe', 'probe_long', 'probe_short'] })
 
     ctx.on('agent/assistant-stream', ({ frame }) => {
       if (frame.type !== 'chunk') return
       const c = frame.chunk
-      if (c.type === 'block-end' && c.block?.type === 'probe_long') marks.longBlockEnd = now()
+      if (c.type === 'block-end' && c.block?.type === 'tool-call' && c.block.name === 'probe_long') marks.longBlockEnd = now()
     })
 
     ctx.llm.registerAdapter(['mock'], new class extends LlmAdapter {

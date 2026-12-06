@@ -1,6 +1,6 @@
 {
   "name": "mindagent-dsh-streaming-tool-execution",
-  "version": "0.2.2-rc.1",
+  "version": "0.2.2-rc.1.1",
   "description": "Overlaps parallel-safe native tool calls with model streaming for DSH 0.2.2-rc.1.",
   "repository": {
     "type": "git",

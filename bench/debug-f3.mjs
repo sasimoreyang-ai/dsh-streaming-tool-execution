@@ -18,7 +18,7 @@ const events = []
 let requests = 0
 await mountAgentLoopTestDependencies(ctx)
 await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
-await ctx.plugin(plugin, { streamingToolExecution: true })
+await ctx.plugin(plugin, { streamingToolExecution: true, speculativeTools: ['probe', 'probe_long', 'probe_short'] })
 const agent = await ctx.agentLoop.create('dbg', { provider: 'mock', model: 'fixture' })
 ctx.on('session/event', (_s, e) => {
   events.push({ type: e.type, callId: e.callId ?? undefined, name: e.name ?? undefined, at: now() })

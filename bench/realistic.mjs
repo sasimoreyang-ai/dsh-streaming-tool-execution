@@ -57,7 +57,7 @@ async function oneTurn({ enabled, pattern, callMs, toolMs, agentName }) {
     await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
     const harness = ctx.agentLoop
-    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true })
+    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true, speculativeTools: ['probe', 'probe_long', 'probe_short'] })
 
     ctx.on('agent/assistant-stream', ({ frame }) => {
       if (frame.type !== 'chunk') return

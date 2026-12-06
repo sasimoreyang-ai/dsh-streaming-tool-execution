@@ -11,12 +11,13 @@ import * as plugin from '../index.js'
 
 function* call(id = 'one', name = 'read_fixture', index = 0) {
   yield { type: 'block-start', index, blockType: 'tool-call' }
-  yield { type: 'tool-call-delta', index, id, name, argumentsDelta: '{}' }
-  yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: '{}' } }
+  yield { type: 'tool-call-delta', index, id, name, argumentsDelta: '{"value":1}' }
+  yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: '{"value":1}' } }
 }
+const progress = (index = 20) => ({ type: 'text-delta', index, text: 'continuing' })
 const finish = kind => ({ type: 'finish', reason: { kind } })
 
-async function setup(t, script, enabled = true, maxParallelToolCalls = 10) {
+async function setup(t, script, enabled = true, maxParallelToolCalls = 10, speculativeTools = ['read_fixture', 'write_fixture']) {
   const ctx = new Context()
   const releases = []
   const gate = () => {
@@ -30,7 +31,7 @@ async function setup(t, script, enabled = true, maxParallelToolCalls = 10) {
   const harness = ctx.agentLoop
   const originalResolve = Object.getOwnPropertyDescriptor(ctx.tools, 'resolve')
   const originalExecute = Object.getOwnPropertyDescriptor(ctx.tools, 'execute')
-  const fork = await ctx.plugin(plugin, { streamingToolExecution: enabled })
+  const fork = await ctx.plugin(plugin, { streamingToolExecution: enabled, speculativeTools })
   const errors = []
   const events = []
   ctx.on('agent/error', payload => errors.push(payload.error))
@@ -64,7 +65,7 @@ async function setup(t, script, enabled = true, maxParallelToolCalls = 10) {
 
 test('real rc.1 loop overlaps decode and executes all policy stages once in durable order', { timeout: 5000 }, async t => {
   let streamGate
-  const h = await setup(t, async function* () { yield* call(); await streamGate.promise; yield finish('tool-calls') })
+  const h = await setup(t, async function* () { yield* call(); yield progress(); await streamGate.promise; yield finish('tool-calls') })
   streamGate = h.gate()
   const started = h.gate()
   let calls = 0
@@ -126,7 +127,7 @@ test('exclusive call and all following calls wait for message settlement', { tim
 
 test('step admission is evaluated once and passed to speculative conditional tools', { timeout: 5000 }, async t => {
   let started
-  const h = await setup(t, async function* () { yield* call(); await started.promise; yield finish('tool-calls') })
+  const h = await setup(t, async function* () { yield* call(); yield progress(); await started.promise; yield finish('tool-calls') })
   started = h.gate()
   let conditions = 0
   h.register('read_fixture', async (_args, exec) => { assert.ok(exec.toolSet); started.resolve(); return 'ok' }, true,
@@ -179,6 +180,7 @@ test('concurrent agents can reuse the same call id without claiming each other',
     if (seen.has(options.sessionId)) { yield finish('stop'); return }
     seen.add(options.sessionId)
     yield* call('shared-id')
+    yield progress()
     await bothStarted.promise
     yield finish('tool-calls')
   }
@@ -201,7 +203,7 @@ test('concurrent agents can reuse the same call id without claiming each other',
 test('max-tokens aborts and drains speculation without committing tool results', { timeout: 5000 }, async t => {
   let started
   let cleaned = false
-  const h = await setup(t, async function* () { yield* call(); await started.promise; yield finish('max-tokens') })
+  const h = await setup(t, async function* () { yield* call(); yield progress(); await started.promise; yield finish('max-tokens') })
   started = h.gate()
   h.register('read_fixture', async (_args, exec) => {
     started.resolve()
@@ -215,7 +217,7 @@ test('max-tokens aborts and drains speculation without committing tool results',
 
 test('unloading aborts running speculation and restores native pipeline methods', { timeout: 5000 }, async t => {
   let streamGate
-  const h = await setup(t, async function* () { yield* call(); await streamGate.promise; yield finish('max-tokens') })
+  const h = await setup(t, async function* () { yield* call(); yield progress(); await streamGate.promise; yield finish('max-tokens') })
   streamGate = h.gate()
   const started = h.gate()
   let cleaned = false
@@ -242,6 +244,7 @@ test('caller cancellation drains tools before the real loop becomes idle', { tim
   let cleaned = false
   const h = await setup(t, async function* (options) {
     yield* call()
+    yield progress()
     await started.promise
     await delay(10000, undefined, { signal: options.signal })
   })
@@ -267,6 +270,7 @@ test('failed attempt drains before retry and reused call ids execute once per at
     if (request === 2) assert.equal(cleaned, true)
     yield* call()
     if (request === 1) {
+      yield progress()
       await started.promise
       yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNKNOWN', message: 'retry fixture' } } }
     } else yield finish('tool-calls')
@@ -334,6 +338,7 @@ test('parallel capacity replenishes while decode is open and results retain mode
   let peak = 0
   const h = await setup(t, async function* () {
     yield* call('a'); yield* call('b', 'read_fixture', 1); yield* call('c', 'read_fixture', 2)
+    yield progress()
     await twoStarted.promise
     assert.equal(active, 2)
     release.resolve()
@@ -362,6 +367,7 @@ test('unloading during native batch consumption drains without re-running queued
   let bothStarted
   const h = await setup(t, async function* () {
     yield* call('a'); yield* call('b', 'read_fixture', 1)
+    yield progress()
     await bothStarted.promise
     yield finish('tool-calls')
   })
@@ -399,7 +405,7 @@ test('approval without an approval channel denies early execution', { timeout: 5
 
 test('unload after speculative dispatch and before normal stream finish never replays the body', { timeout: 5000 }, async t => {
   let gate
-  const h = await setup(t, async function* () { yield* call(); await gate.promise; yield finish('tool-calls') })
+  const h = await setup(t, async function* () { yield* call(); yield progress(); await gate.promise; yield finish('tool-calls') })
   gate = h.gate()
   const started = h.gate()
   let calls = 0
@@ -411,4 +417,72 @@ test('unload after speculative dispatch and before normal stream finish never re
   await idle
   assert.equal(calls, 1)
   assert.deepEqual(h.errors, [])
+})
+
+
+test('tail-flushed parallel calls wait for the native commit', async t => {
+  let h
+  let calls = 0
+  h = await setup(t, async function* () {
+    const first = [...call()]
+    const second = [...call('two', 'read_fixture', 1)]
+    yield* first.slice(0, -1)
+    yield* second.slice(0, -1)
+    yield first.at(-1)
+    yield second.at(-1)
+    await delay(15)
+    assert.equal(calls, 0)
+    yield finish('tool-calls')
+  })
+  h.register('read_fixture', async () => {
+    assert.ok(h.events.some(e => e.type === 'assistant/message'))
+    calls++
+    return 'ok'
+  })
+  await h.run()
+  assert.equal(calls, 2)
+  assert.deepEqual(h.errors, [])
+})
+
+test('default empty allowlist leaves the native tool service untouched', async t => {
+  const h = await setup(t, async function* () {
+    yield* call()
+    yield progress()
+    yield finish('tool-calls')
+  }, true, 10, [])
+  assert.deepEqual(Object.getOwnPropertyDescriptor(h.ctx.tools, 'execute'), h.originalExecute)
+  let calls = 0
+  h.register('read_fixture', async () => { calls++; return 'ok' })
+  await h.run()
+  assert.equal(calls, 1)
+  assert.deepEqual(h.errors, [])
+})
+
+test('committed batch mismatch stops the step without replaying an admitted body', async t => {
+  let started
+  const h = await setup(t, async function* () {
+    yield* call()
+    yield progress()
+    await started.promise
+    yield finish('tool-calls')
+  })
+  started = h.gate()
+  let calls = 0
+  h.register('read_fixture', async () => { calls++; started.resolve(); return 'ok' })
+  const execute = h.ctx.tools.execute
+  h.ctx.tools.execute = input => execute({ ...input, calls: input.calls.map(block => ({
+    ...block, arguments: '{"changed":true}',
+  })) })
+  await h.run()
+  assert.equal(calls, 1)
+  assert.match(String(h.errors[0]), /cannot claim speculative calls/)
+})
+
+test('a tail-only truncated tool never runs or adds cleanup work', async t => {
+  const h = await setup(t, async function* () { yield* call(); yield finish('max-tokens') })
+  let calls = 0
+  h.register('read_fixture', async () => { calls++; return 'unexpected' })
+  await h.run()
+  assert.equal(calls, 0)
+  assert.equal(h.events.some(e => e.type === 'tool/result'), false)
 })

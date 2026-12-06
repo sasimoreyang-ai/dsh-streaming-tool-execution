@@ -50,7 +50,7 @@ async function oneTurn({ enabled, callCount, chunkMs, remainingChunks, toolMs, a
     await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
     const harness = ctx.agentLoop
-    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true })
+    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true, speculativeTools: ['probe', 'probe_long', 'probe_short'] })
 
     ctx.on('agent/assistant-stream', ({ frame }) => {
       if (frame.type !== 'chunk') return
@@ -157,7 +157,7 @@ async function oneConcurrentBatch({ enabled, sessions, chunkMs, remainingChunks,
     await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
     const harness = ctx.agentLoop
-    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true })
+    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true, speculativeTools: ['probe', 'probe_long', 'probe_short'] })
 
     ctx.on('agent/assistant-stream', ({ agent, frame }) => {
       const mark = perAgent.get(agent)
@@ -358,7 +358,7 @@ async function oneControlTurn({ enabled, kind, chunkMs, remainingChunks, toolMs,
     await mountAgentLoopTestDependencies(ctx)
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
     const harness = ctx.agentLoop
-    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true })
+    if (enabled) await ctx.plugin(plugin, { streamingToolExecution: true, speculativeTools: ['probe', 'probe_long', 'probe_short'] })
     const seen = new Set()
     ctx.llm.registerAdapter(['mock'], new class extends LlmAdapter {
       async *stream(options) {
